@@ -83,7 +83,7 @@ $DRY_RUN = "false"
 #   Custom ENV_NAME: ARGUMENT_5 = Graph endpoint, ARGUMENT_6 = login endpoint
 
 # Authentication mode: "ClientSecret" (default), "ManagedIdentity", or "Certificate".
-$AZURE_AUTH_MODE = "Certificate"
+$AZURE_AUTH_MODE = "ClientSecret"
 # Supported ENV_NAME values (exact, case-sensitive): Global, USGov, USGovDoD, China, Custom
 $ENV_NAME = "Global"
 
