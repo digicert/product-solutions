@@ -10,14 +10,11 @@
     certificate data from the TLM Agent through the DC1_POST_SCRIPT_DATA environment
     variable (Base64-encoded JSON) and is therefore invoked NON-INTERACTIVELY.
 
-    DEPRECATION: Hardcoding configuration values in this script is deprecated.
-    Support for this option will be removed in the next version.
-
     IMPORTANT: Do NOT add a param() block to this script. The TLM Agent does not pass
     named PowerShell parameters; a [Parameter(Mandatory)] declaration will cause the
     agent run to fail (or hang) during parameter binding, before any log line is written,
     even though the same script runs fine when launched by hand. Target/connection values
-    are configured in the CONFIGURATION section below or sourced from documented AWR arguments.
+    are supplied through the documented AWR arguments.
 .NOTES
     Legal Notice (version January 1, 2026)
     Copyright © 2026 DigiCert. All rights reserved.
@@ -65,7 +62,7 @@ $MaximumVariableCount = 32768
 # ============================================================================
 $LEGAL_NOTICE_ACCEPT = "false"   # Set to "true" to accept the legal notice and proceed with execution
 $LOGFILE             = "C:\Program Files\DigiCert\TLM Agent\log\azure-app-proxy.log"
-$SCRIPT_VERSION      = "1.2.0"
+$SCRIPT_VERSION      = "1.3.0"
 
 # Dry-run mode:
 #   "true"  = do NOT call Microsoft Graph. Instead, log the exact Graph operations
@@ -75,52 +72,24 @@ $SCRIPT_VERSION      = "1.2.0"
 $DRY_RUN = "false"
 
 # ---- Azure / Entra ID configuration ----------------------------------------
-# A non-empty value configured here takes precedence over the AWR argument:
-#   ARGUMENT_1 = APP_PROXY_OBJECT_ID (both authentication modes)
+# Authentication values are read from the JSON args array:
+#   ARGUMENT_1 = APP_PROXY_OBJECT_ID (all authentication modes)
 #   ManagedIdentity: ARGUMENT_2 = AZURE_MANAGED_IDENTITY_CLIENT_ID (optional)
 #   ClientSecret: ARGUMENT_2 = AZURE_TENANT_ID, ARGUMENT_3 = AZURE_CONNECTION_APPID,
 #                 ARGUMENT_4 = AZURE_CLIENT_SECRET
-# Decoded JSON is not logged. Only the last four characters of mapped,
-# non-secret AWR arguments are logged; secrets and unused arguments are redacted.
+#   Certificate: ARGUMENT_2 = AZURE_TENANT_ID, ARGUMENT_3 = AZURE_CONNECTION_APPID,
+#                ARGUMENT_4 = AZURE_CERT_THUMBPRINT
+#   ENV_NAME is an exact, case-sensitive value: Global, USGov, USGovDoD, China, or Custom
+#   Custom ENV_NAME: ARGUMENT_5 = Graph endpoint, ARGUMENT_6 = login endpoint
 
-# Authentication mode: "ClientSecret" (default) or "ManagedIdentity".
+# Authentication mode: "ClientSecret" (default), "ManagedIdentity", or "Certificate".
 $AZURE_AUTH_MODE = "ClientSecret"
+# Supported ENV_NAME values (exact, case-sensitive): Global, USGov, USGovDoD, China, Custom
+$ENV_NAME = "Global"
 
-# The three values below are required ONLY when $AZURE_AUTH_MODE = "ClientSecret".
-# They are ignored in "ManagedIdentity" mode.
-
-# Entra ID (Azure AD) tenant ID (Directory ID) used for ClientSecret authentication.
-$AZURE_TENANT_ID        = ""
-
-# Application (client) ID of the connection app registration for ClientSecret
-# authentication. The authentication principal needs the required Graph Application
-# permissions with tenant-wide consent.
-$AZURE_CONNECTION_APPID = ""
-
-# Client secret VALUE (not the secret ID) of the connection app registration.
-# Treat as a credential: restrict file access, never commit or log it, and rotate
-# it before expiry. In ClientSecret mode, ARGUMENT_4 supplies it when this is blank.
-$AZURE_CLIENT_SECRET    = ""
-
-# For ManagedIdentity, leave blank to use a system-assigned identity, or set
-# the client ID of a user-assigned managed identity. The TLM Agent must run on
-# Azure compute with that identity assigned and granted the required Graph
-# permissions. In ManagedIdentity mode, ARGUMENT_2 is used when this is blank.
-$AZURE_MANAGED_IDENTITY_CLIENT_ID = ""
-
-# Object ID of the Application Proxy app whose custom-domain certificate should
-# be replaced. Use the APP REGISTRATION (Application) Object ID:
-#   Entra ID > App registrations > <App Proxy app> > Overview > Object ID
-# Do NOT use the Enterprise Application (Service Principal) Object ID or the
-# Application (client) ID; the beta/applications/{id} endpoint rejects both.
-# ARGUMENT_1 is used in either authentication mode when this is blank.
-$APP_PROXY_OBJECT_ID   = ""
-
-# ---- Optional: certificate-based auth alternative ---------------------------
-# If you prefer certificate auth over a client secret, populate a thumbprint and
-# switch the Connect-MgGraph call in the custom section accordingly, e.g.:
-# $AZURE_CERT_THUMBPRINT = (Get-ChildItem Cert:\LocalMachine\My |
-#     Where-Object { $_.Subject -like "*your-graph-auth-cert*" }).Thumbprint
+# For Certificate mode, install the app certificate in the TLM Agent service
+# account's CurrentUser\My store or LocalMachine\My, with private-key access.
+# Supply its thumbprint as ARGUMENT_4; the thumbprint is not logged.
 
 # ============================================================================
 # FUNCTIONS
@@ -187,63 +156,119 @@ try {
 # ============================================================================
 # EXTRACT ARGUMENTS FROM JSON (AWR Parameters 1-15)
 # ============================================================================
-# Extract standard AWR arguments. The argument mapping depends on the selected
-# authentication mode; see the CONFIGURATION comments above.
+# Read AWR arguments directly from the JSON array. The argument mapping depends
+# on the selected authentication mode; see the CONFIGURATION comments above.
 Write-LogMessage "Extracting arguments from JSON..."
 
 $ARGUMENT_1 = ""; $ARGUMENT_2 = ""; $ARGUMENT_3 = ""; $ARGUMENT_4 = ""; $ARGUMENT_5 = ""
 $ARGUMENT_6 = ""; $ARGUMENT_7 = ""; $ARGUMENT_8 = ""; $ARGUMENT_9 = ""; $ARGUMENT_10 = ""
 $ARGUMENT_11 = ""; $ARGUMENT_12 = ""; $ARGUMENT_13 = ""; $ARGUMENT_14 = ""; $ARGUMENT_15 = ""
 
-if ($JSON_OBJECT.args) {
-    $ARGS_ARRAY = $JSON_OBJECT.args
+$ARGS_ARRAY = @()
+if ($null -ne $JSON_OBJECT.args) {
+    $ARGS_ARRAY = @($JSON_OBJECT.args)
     Write-LogMessage "AWR args received: count=$($ARGS_ARRAY.Count)"
 
     for ($i = 0; $i -lt [Math]::Min($ARGS_ARRAY.Count, 15); $i++) {
-        $value = ($ARGS_ARRAY[$i] -replace '\s', '').Trim()
+        $value = [string]$ARGS_ARRAY[$i]
         Set-Variable -Name "ARGUMENT_$($i + 1)" -Value $value
-        $suffixLength = [Math]::Min(4, $value.Length)
-        $suffix = $value.Substring($value.Length - $suffixLength)
-        Write-LogMessage "ARGUMENT_$($i + 1) last $suffixLength characters: ...$suffix"
     }
 }
 
-# Use AWR arguments only when the corresponding script setting is empty.
-if ([string]::IsNullOrWhiteSpace($APP_PROXY_OBJECT_ID) -and
-    -not [string]::IsNullOrWhiteSpace($ARGUMENT_1)) {
-    $APP_PROXY_OBJECT_ID = $ARGUMENT_1
-    Write-LogMessage "APP_PROXY_OBJECT_ID sourced from ARGUMENT_1"
-}
+$APP_PROXY_OBJECT_ID = $ARGUMENT_1.Trim()
 if ($AZURE_AUTH_MODE -eq "ManagedIdentity") {
-    if ([string]::IsNullOrWhiteSpace($AZURE_MANAGED_IDENTITY_CLIENT_ID) -and
-        -not [string]::IsNullOrWhiteSpace($ARGUMENT_2)) {
-        $AZURE_MANAGED_IDENTITY_CLIENT_ID = $ARGUMENT_2
-        Write-LogMessage "AZURE_MANAGED_IDENTITY_CLIENT_ID sourced from ARGUMENT_2"
-    }
+    $AZURE_MANAGED_IDENTITY_CLIENT_ID = $ARGUMENT_2.Trim()
 } elseif ($AZURE_AUTH_MODE -eq "ClientSecret") {
-    if ([string]::IsNullOrWhiteSpace($AZURE_TENANT_ID) -and
-        -not [string]::IsNullOrWhiteSpace($ARGUMENT_2)) {
-        $AZURE_TENANT_ID = $ARGUMENT_2
-        Write-LogMessage "AZURE_TENANT_ID sourced from ARGUMENT_2"
+    $AZURE_TENANT_ID = $ARGUMENT_2.Trim()
+    $AZURE_CONNECTION_APPID = $ARGUMENT_3.Trim()
+    $AZURE_CLIENT_SECRET = $ARGUMENT_4
+} elseif ($AZURE_AUTH_MODE -eq "Certificate") {
+    $AZURE_TENANT_ID = $ARGUMENT_2.Trim()
+    $AZURE_CONNECTION_APPID = $ARGUMENT_3.Trim()
+    $AZURE_CERT_THUMBPRINT = $ARGUMENT_4 -replace '\s', ''
+}
+
+switch -Exact -CaseSensitive ($ENV_NAME) {
+    "Global" {
+        $ENV_NAME = "Global"
+        $LOGIN_ENDPOINT = "https://login.microsoftonline.com"
+        $GRAPH_ENDPOINT = "https://graph.microsoft.com"
+        break
     }
-    if ([string]::IsNullOrWhiteSpace($AZURE_CONNECTION_APPID) -and
-        -not [string]::IsNullOrWhiteSpace($ARGUMENT_3)) {
-        $AZURE_CONNECTION_APPID = $ARGUMENT_3
-        Write-LogMessage "AZURE_CONNECTION_APPID sourced from ARGUMENT_3"
+    "USGov" {
+        $ENV_NAME = "USGov"
+        $LOGIN_ENDPOINT = "https://login.microsoftonline.us"
+        $GRAPH_ENDPOINT = "https://graph.microsoft.us"
+        break
     }
-    if ([string]::IsNullOrWhiteSpace($AZURE_CLIENT_SECRET) -and
-        -not [string]::IsNullOrWhiteSpace($ARGUMENT_4)) {
-        $AZURE_CLIENT_SECRET = $ARGUMENT_4
-        Write-LogMessage "AZURE_CLIENT_SECRET sourced from ARGUMENT_4"
+    "USGovDoD" {
+        $ENV_NAME = "USGovDoD"
+        $LOGIN_ENDPOINT = "https://login.microsoftonline.us"
+        $GRAPH_ENDPOINT = "https://dod-graph.microsoft.us"
+        break
+    }
+    "China" {
+        $ENV_NAME = "China"
+        $LOGIN_ENDPOINT = "https://login.chinacloudapi.cn"
+        $GRAPH_ENDPOINT = "https://microsoftgraph.chinacloudapi.cn"
+        break
+    }
+    "Custom" {
+        $ENV_NAME = "Custom"
+        if ($ARGS_ARRAY.Count -lt 6) {
+            Write-LogMessage "ERROR: Custom ENV_NAME requires ARGUMENT_5 (Graph endpoint) and ARGUMENT_6 (login endpoint)."
+            exit 1
+        }
+        $GRAPH_ENDPOINT = $ARGUMENT_5.Trim()
+        $LOGIN_ENDPOINT = $ARGUMENT_6.Trim()
+        break
+    }
+    default {
+        Write-LogMessage "ERROR: Unsupported ENV_NAME '$ENV_NAME'. Use Global, USGov, USGovDoD, China, or Custom."
+        exit 1
     }
 }
 
-# Log resolved configuration after applying AWR argument fallbacks (never log the client secret)
+$GRAPH_ENDPOINT = $GRAPH_ENDPOINT.TrimEnd("/")
+$LOGIN_ENDPOINT = $LOGIN_ENDPOINT.TrimEnd("/")
+foreach ($endpoint in @(
+    @{ Name = "Graph endpoint"; Value = $GRAPH_ENDPOINT },
+    @{ Name = "Login endpoint"; Value = $LOGIN_ENDPOINT }
+)) {
+    $parsedEndpoint = $null
+    if (-not [uri]::TryCreate($endpoint.Value, [System.UriKind]::Absolute, [ref]$parsedEndpoint) -or
+        $parsedEndpoint.Scheme -ne "https" -or
+        -not [string]::IsNullOrEmpty($parsedEndpoint.UserInfo) -or
+        -not [string]::IsNullOrEmpty($parsedEndpoint.Query) -or
+        -not [string]::IsNullOrEmpty($parsedEndpoint.Fragment)) {
+        Write-LogMessage "ERROR: $($endpoint.Name) '$($endpoint.Value)' must be a valid HTTPS base URL without user info, query, or fragment."
+        exit 1
+    }
+}
+
+$GRAPH_ENVIRONMENT_NAME = $ENV_NAME
+if ($ENV_NAME -eq "Custom") {
+    $hashAlgorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $environmentHash = [System.BitConverter]::ToString(
+            $hashAlgorithm.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$LOGIN_ENDPOINT`n$GRAPH_ENDPOINT"))
+        ).Replace("-", "").Substring(0, 16)
+    } finally {
+        $hashAlgorithm.Dispose()
+    }
+    # Keep distinct custom endpoint pairs registered as separate environments.
+    $GRAPH_ENVIRONMENT_NAME = "TLMCustom$environmentHash"
+}
+
+# Log resolved configuration
 Write-LogMessage "Configuration:"
 Write-LogMessage "  LEGAL_NOTICE_ACCEPT : $LEGAL_NOTICE_ACCEPT"
 Write-LogMessage "  DRY_RUN             : $DRY_RUN"
 Write-LogMessage "  LOGFILE             : $LOGFILE"
 Write-LogMessage "  AZURE_AUTH_MODE     : $AZURE_AUTH_MODE"
+Write-LogMessage "  ENV_NAME            : $ENV_NAME"
+Write-LogMessage "  LOGIN_ENDPOINT      : $LOGIN_ENDPOINT"
+Write-LogMessage "  GRAPH_ENDPOINT      : $GRAPH_ENDPOINT"
 Write-LogMessage "  APP_PROXY_OBJECT_ID : $APP_PROXY_OBJECT_ID"
 if ($AZURE_AUTH_MODE -eq "ClientSecret") {
     Write-LogMessage "  AZURE_TENANT_ID     : $AZURE_TENANT_ID"
@@ -259,6 +284,14 @@ if ($AZURE_AUTH_MODE -eq "ClientSecret") {
     } else {
         Write-LogMessage "  MANAGED_IDENTITY    : User-assigned"
         Write-LogMessage "  MANAGED_IDENTITY_CLIENT_ID : $AZURE_MANAGED_IDENTITY_CLIENT_ID"
+    }
+} elseif ($AZURE_AUTH_MODE -eq "Certificate") {
+    Write-LogMessage "  AZURE_TENANT_ID     : $AZURE_TENANT_ID"
+    Write-LogMessage "  CONNECTION_APPID    : $AZURE_CONNECTION_APPID"
+    if (-not [string]::IsNullOrEmpty($AZURE_CERT_THUMBPRINT)) {
+        Write-LogMessage "  CERTIFICATE        : Configured (thumbprint not logged)"
+    } else {
+        Write-LogMessage "  CERTIFICATE        : NOT configured"
     }
 }
 
@@ -354,12 +387,14 @@ try {
 #   $PFX_PASSWORD     - Password for the PFX/P12 file
 #   $CERT_SERIAL      - Serial number of the validated certificate
 #   $CERT_THUMBPRINT  - Thumbprint of the validated certificate
-#   $ARGUMENT_1..15   - AWR parameters; ARGUMENT_1..4 may provide configuration fallbacks
+#   $ARGUMENT_1..15   - AWR parameters read from the JSON args array
 #   $JSON_STRING      - Complete decoded JSON string
 #   $JSON_OBJECT      - Parsed JSON object
 #
-# Configuration values (from top of file):
-#   $AZURE_TENANT_ID, $AZURE_CONNECTION_APPID, $AZURE_CLIENT_SECRET, $APP_PROXY_OBJECT_ID
+# Configuration values:
+#   $AZURE_TENANT_ID, $AZURE_CONNECTION_APPID, $AZURE_CLIENT_SECRET,
+#   $AZURE_CERT_THUMBPRINT, $APP_PROXY_OBJECT_ID
+#   $ENV_NAME, $LOGIN_ENDPOINT, $GRAPH_ENDPOINT
 #
 # Utility:
 #   Write-LogMessage "text" - timestamped log entry
@@ -370,16 +405,20 @@ Write-LogMessage "Starting Azure App Proxy certificate upload..."
 Write-LogMessage "=========================================="
 
 # --- Validate required configuration before attempting any Graph call --------
-if ($AZURE_AUTH_MODE -notin @("ClientSecret", "ManagedIdentity")) {
-    Write-LogMessage "ERROR: Unsupported AZURE_AUTH_MODE '$AZURE_AUTH_MODE'. Use 'ClientSecret' or 'ManagedIdentity'."
+if ($AZURE_AUTH_MODE -notin @("ClientSecret", "ManagedIdentity", "Certificate")) {
+    Write-LogMessage "ERROR: Unsupported AZURE_AUTH_MODE '$AZURE_AUTH_MODE'. Use 'ClientSecret', 'ManagedIdentity', or 'Certificate'."
     exit 1
 }
 
 $missingConfig = @()
-if ($AZURE_AUTH_MODE -eq "ClientSecret") {
+if ($AZURE_AUTH_MODE -in @("ClientSecret", "Certificate")) {
     if ([string]::IsNullOrEmpty($AZURE_TENANT_ID))        { $missingConfig += "AZURE_TENANT_ID" }
     if ([string]::IsNullOrEmpty($AZURE_CONNECTION_APPID)) { $missingConfig += "AZURE_CONNECTION_APPID" }
+}
+if ($AZURE_AUTH_MODE -eq "ClientSecret") {
     if ([string]::IsNullOrEmpty($AZURE_CLIENT_SECRET))    { $missingConfig += "AZURE_CLIENT_SECRET" }
+} elseif ($AZURE_AUTH_MODE -eq "Certificate") {
+    if ([string]::IsNullOrEmpty($AZURE_CERT_THUMBPRINT))  { $missingConfig += "AZURE_CERT_THUMBPRINT" }
 }
 if ([string]::IsNullOrEmpty($APP_PROXY_OBJECT_ID))    { $missingConfig += "APP_PROXY_OBJECT_ID" }
 
@@ -391,7 +430,7 @@ if ($missingConfig.Count -gt 0) {
         Write-LogMessage "Continuing dry run so the intended Graph operations can still be previewed."
     } else {
         Write-LogMessage "ERROR: Missing required configuration value(s): $($missingConfig -join ', ')"
-        Write-LogMessage "Populate these in the CONFIGURATION section at the top of the script."
+        Write-LogMessage "Provide these through the JSON args array as documented in the CONFIGURATION section."
         exit 1
     }
 }
@@ -422,7 +461,7 @@ $params = @{
     }
 }
 
-$verifyUri = "https://graph.microsoft.com/beta/applications/$APP_PROXY_OBJECT_ID/onPremisesPublishing"
+$verifyUri = "$GRAPH_ENDPOINT/beta/applications/$APP_PROXY_OBJECT_ID/onPremisesPublishing"
 
 try {
     if ($DRY_RUN -eq "true") {
@@ -436,14 +475,16 @@ try {
         Write-LogMessage "[DRY RUN] Import-Module Microsoft.Graph"
         if ($AZURE_AUTH_MODE -eq "ManagedIdentity") {
             if ([string]::IsNullOrEmpty($AZURE_MANAGED_IDENTITY_CLIENT_ID)) {
-                Write-LogMessage "[DRY RUN] Connect-MgGraph -Identity -NoWelcome"
+                Write-LogMessage "[DRY RUN] Connect-MgGraph -Identity -Environment '$GRAPH_ENVIRONMENT_NAME' -NoWelcome"
             } else {
-                Write-LogMessage "[DRY RUN] Connect-MgGraph -Identity -ClientId '$AZURE_MANAGED_IDENTITY_CLIENT_ID' -NoWelcome"
+                Write-LogMessage "[DRY RUN] Connect-MgGraph -Identity -ClientId '$AZURE_MANAGED_IDENTITY_CLIENT_ID' -Environment '$GRAPH_ENVIRONMENT_NAME' -NoWelcome"
             }
+        } elseif ($AZURE_AUTH_MODE -eq "Certificate") {
+            Write-LogMessage "[DRY RUN] Connect-MgGraph -ClientId '$AZURE_CONNECTION_APPID' -TenantId '$AZURE_TENANT_ID' -CertificateThumbprint <configured, not logged> -Environment '$GRAPH_ENVIRONMENT_NAME' -NoWelcome"
         } else {
             Write-LogMessage "[DRY RUN] Connect-MgGraph -TenantId '$AZURE_TENANT_ID' ``"
             Write-LogMessage "[DRY RUN]     -ClientSecretCredential <PSCredential UserName='$AZURE_CONNECTION_APPID' Password=*** (client secret, not logged)> ``"
-            Write-LogMessage "[DRY RUN]     -NoWelcome"
+            Write-LogMessage "[DRY RUN]     -Environment '$GRAPH_ENVIRONMENT_NAME' -NoWelcome"
         }
         Write-LogMessage "[DRY RUN] Update-MgApplication -ApplicationId '$APP_PROXY_OBJECT_ID' -BodyParameter <payload>"
         Write-LogMessage "[DRY RUN]     payload.onPremisesPublishing.verifiedCustomDomainKeyCredential.type      = X509CertAndPassword"
@@ -476,24 +517,45 @@ try {
         Import-Module Microsoft.Graph.Applications -ErrorAction Stop
         Write-LogMessage "Microsoft.Graph module imported successfully"
 
+        if ($ENV_NAME -eq "Custom") {
+            $registeredEnvironment = Get-MgEnvironment -ErrorAction Stop |
+                Where-Object { $_.Name -eq $GRAPH_ENVIRONMENT_NAME } |
+                Select-Object -First 1
+
+            if ($registeredEnvironment) {
+                if ($registeredEnvironment.AzureADEndpoint.TrimEnd("/") -ne $LOGIN_ENDPOINT -or
+                    $registeredEnvironment.GraphEndpoint.TrimEnd("/") -ne $GRAPH_ENDPOINT) {
+                    throw "Registered Graph environment '$GRAPH_ENVIRONMENT_NAME' does not match the supplied custom endpoints."
+                }
+            } else {
+                Add-MgEnvironment -Name $GRAPH_ENVIRONMENT_NAME `
+                    -AzureADEndpoint $LOGIN_ENDPOINT `
+                    -GraphEndpoint $GRAPH_ENDPOINT `
+                    -ErrorAction Stop | Out-Null
+            }
+        }
+
         # --- Connect to Graph ------------------------------------------------
         if ($AZURE_AUTH_MODE -eq "ManagedIdentity") {
             Write-LogMessage "Connecting to Microsoft Graph using managed identity..."
             if ([string]::IsNullOrEmpty($AZURE_MANAGED_IDENTITY_CLIENT_ID)) {
-                Connect-MgGraph -Identity -NoWelcome -ErrorAction Stop
+                Connect-MgGraph -Identity -Environment $GRAPH_ENVIRONMENT_NAME -NoWelcome -ErrorAction Stop
             } else {
-                Connect-MgGraph -Identity -ClientId $AZURE_MANAGED_IDENTITY_CLIENT_ID -NoWelcome -ErrorAction Stop
+                Connect-MgGraph -Identity -ClientId $AZURE_MANAGED_IDENTITY_CLIENT_ID -Environment $GRAPH_ENVIRONMENT_NAME -NoWelcome -ErrorAction Stop
             }
+        } elseif ($AZURE_AUTH_MODE -eq "Certificate") {
+            Write-LogMessage "Connecting to Microsoft Graph using certificate authentication (Tenant: $AZURE_TENANT_ID)..."
+            Connect-MgGraph -ClientId $AZURE_CONNECTION_APPID -TenantId $AZURE_TENANT_ID -CertificateThumbprint $AZURE_CERT_THUMBPRINT -Environment $GRAPH_ENVIRONMENT_NAME -NoWelcome -ErrorAction Stop
         } else {
             Write-LogMessage "Connecting to Microsoft Graph (Tenant: $AZURE_TENANT_ID)..."
-            Connect-MgGraph -TenantId $AZURE_TENANT_ID -ClientSecretCredential $ClientSecretCredential -NoWelcome -ErrorAction Stop
+            Connect-MgGraph -TenantId $AZURE_TENANT_ID -ClientSecretCredential $ClientSecretCredential -Environment $GRAPH_ENVIRONMENT_NAME -NoWelcome -ErrorAction Stop
         }
         Write-LogMessage "Connected to Microsoft Graph successfully"
 
         # --- Upload the certificate ------------------------------------------
         # onPremisesPublishing is beta-only; Update-MgApplication targets v1.0 and rejects it.
         Write-LogMessage "Uploading certificate to Application Proxy..."
-        $updateUri = "https://graph.microsoft.com/beta/applications/$APP_PROXY_OBJECT_ID"
+        $updateUri = "$GRAPH_ENDPOINT/beta/applications/$APP_PROXY_OBJECT_ID"
         Invoke-MgGraphRequest -Method PATCH -Uri $updateUri -Body ($params | ConvertTo-Json -Depth 10) -ContentType "application/json" -ErrorAction Stop
         Write-LogMessage "Certificate uploaded to Azure App Proxy successfully!"
 
