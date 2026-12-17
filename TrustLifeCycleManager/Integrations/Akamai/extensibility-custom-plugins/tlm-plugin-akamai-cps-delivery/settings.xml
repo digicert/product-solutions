@@ -1,0 +1,6 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+  <profiles><profile><id>github</id><repositories>
+    <repository><id>github</id><url>https://digicert.github.io/tlm-plugins-sdk-dist</url></repository>
+  </repositories></profile></profiles>
+  <activeProfiles><activeProfile>github</activeProfile></activeProfiles>
+</settings>

@@ -1,0 +1,21 @@
+{
+  "metadata": {"author": "DigiCert", "email": ""},
+  "core_settings": [
+    {"name": "core_attributes.sensor_id", "label": "sensor_id", "type": "select", "editable": true, "optional": false, "size": "l", "options_provider": "Sensors", "required": true, "validation": [{"rule": "alphaNumericRule"}]}
+  ],
+  "config_settings": [
+    {"name": "config_attributes.host", "label": "Akamai EdgeGrid host", "type": "input", "editable": true, "optional": false, "size": "l", "required": true, "validation": [{"rule": "requiredRule"}]},
+    {"name": "config_attributes.contractId", "label": "CPS contract ID", "type": "input", "editable": true, "optional": false, "size": "l", "required": true, "validation": [{"rule": "requiredRule"}]},
+    {"name": "config_attributes.clientToken", "label": "EdgeGrid client token", "type": "password", "editable": true, "optional": false, "size": "l", "required": true, "validation": [{"rule": "requiredRule"}]},
+    {"name": "config_attributes.accessToken", "label": "EdgeGrid access token", "type": "password", "editable": true, "optional": false, "size": "l", "required": true, "validation": [{"rule": "requiredRule"}]},
+    {"name": "config_attributes.clientSecret", "label": "EdgeGrid client secret", "type": "password", "editable": true, "optional": false, "size": "l", "required": true, "validation": [{"rule": "requiredRule"}]}
+  ],
+  "additional_settings": [],
+  "credential_sets": [
+    {"name": "sensitive", "fields": [
+      {"name": "config_attributes.clientToken"},
+      {"name": "config_attributes.accessToken"},
+      {"name": "config_attributes.clientSecret"}
+    ]}
+  ]
+}
